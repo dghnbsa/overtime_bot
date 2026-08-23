@@ -18,7 +18,6 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", 123456789))
 DB_FILE = "overtime.db"
 
-# Khai báo múi giờ VN để không bị lệch ngày
 VN_TZ = pytz.timezone('Asia/Ho_Chi_Minh')
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -83,7 +82,6 @@ def delete_entry_by_id(entry_id: int):
 def get_daily_summary_in_range(user_id: int, start_dt: datetime, end_dt: datetime) -> list[tuple]:
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    # ORDER BY DATE ASC giúp sắp xếp ngày từ cũ đến mới
     c.execute("""SELECT DATE(timestamp), SUM(hours) FROM overtime WHERE user_id = ? AND timestamp >= ? AND timestamp < ? GROUP BY DATE(timestamp) ORDER BY DATE(timestamp) ASC""", (user_id, start_dt, end_dt))
     results = c.fetchall()
     conn.close()
@@ -128,8 +126,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Chào {user.mention_html()}!\n\n"
         "<b>Cách dùng:</b>\n"
         "• <code>/them [số_giờ] [ngày/tháng] [ghi_chú]</code>\n"
-        "• <code>/lichsu</code> hoặc <code>/thang</code> - Xem báo cáo tháng\n"
-        "• <code>/xoadulieu</code> - Xoá sạch dữ liệu"
+        "• <code>/lichsu</code> hoặc <code>/thang</code>\n"
+        "• <code>/backup</code> - Tải file dữ liệu thủ công\n"
+        "• <code>/xoadulieu</code>\n"
+        "<i>(Bot sẽ tự động gửi file backup vào 0h mỗi ngày)</i>"
     )
 
 async def them(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -150,7 +150,6 @@ async def them(update: Update, context: ContextTypes.DEFAULT_TYPE):
     entry_date = datetime.now(VN_TZ)
     note_start = 1
     
-    # Logic tách ngày nếu có nhập
     if len(args) > 1:
         date_str = args[1]
         for fmt in ("%d/%m", "%d/%m/%Y", "%d-%m"):
@@ -165,7 +164,6 @@ async def them(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
     note = " ".join(args[note_start:])
     add_overtime(user_id, hours, note, entry_date)
-    
     await update.message.reply_html(f"Đã thêm <b>{hours}</b> giờ.")
 
 async def xoa(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -189,7 +187,6 @@ async def lichsu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = ["🔎 <b>Lịch sử:</b>"]
     total = 0
     for d, h in summaries:
-        # Chuyển đổi định dạng ngày và sửa chữ "h" thành "giờ"
         try:
             date_obj = datetime.strptime(d, "%Y-%m-%d")
             d_formatted = f"{date_obj.day}-{date_obj.month}-{date_obj.year}"
@@ -208,7 +205,24 @@ async def report_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total = get_hours_in_range(user_id, start, end)
     await update.message.reply_html(f"🗓️ Tuần này: <b>{total:.1f}</b> giờ.")
 
-# --- HANDLER XOÁ DỮ LIỆU ---
+# HÀM BACKUP THỦ CÔNG
+async def backup_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id != ADMIN_USER_ID:
+        await update.message.reply_text("⛔ Bạn không có quyền tải file dữ liệu.")
+        return
+        
+    try:
+        with open(DB_FILE, 'rb') as file:
+            await update.message.reply_document(
+                document=file, 
+                filename=f"overtime_backup_{datetime.now(VN_TZ).strftime('%d_%m_%Y_%H%M')}.db",
+                caption="📦 Trọn bộ dữ liệu của bạn đây!"
+            )
+    except Exception as e:
+        await update.message.reply_text(f"❌ Lỗi khi backup: {e}")
+
+# HÀM XÓA DỮ LIỆU
 CONFIRM_DELETE = 0
 async def xoadulieu_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text("⚠️ Gõ /xacnhanxoa để xoá VĨNH VIỄN toàn bộ dữ liệu.")
@@ -221,6 +235,28 @@ async def xoadulieu_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await update.message.reply_text("Đã huỷ.")
     return ConversationHandler.END
 
+# --- SCHEDULER JOBS ---
+async def auto_backup_job(application):
+    logger.info("Đang chạy gửi Auto Backup lúc 0h...")
+    try:
+        with open(DB_FILE, 'rb') as file:
+            await application.bot.send_document(
+                chat_id=ADMIN_USER_ID,
+                document=file,
+                filename=f"overtime_autobackup_{datetime.now(VN_TZ).strftime('%d_%m_%Y')}.db",
+                caption="🌙 [AUTO] Chúc ngủ ngon! Đây là bản sao lưu dữ liệu tự động hằng ngày của bạn."
+            )
+    except Exception as e:
+        logger.error(f"Lỗi khi gửi auto backup: {e}")
+
+scheduler = AsyncIOScheduler(timezone="Asia/Ho_Chi_Minh")
+
+async def post_init(application: Application):
+    # Lệnh cron thiết lập chạy lúc 0:00 mỗi ngày
+    scheduler.add_job(auto_backup_job, 'cron', hour=0, minute=0, args=[application], name="Auto Backup hàng ngày")
+    scheduler.start()
+    logger.info("Scheduler đã khởi động với Job Auto Backup.")
+
 # --- MAIN ---
 def main():
     if not TELEGRAM_TOKEN: 
@@ -228,7 +264,7 @@ def main():
         return
     init_db()
     
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
     
     app.add_handler(ConversationHandler(
         entry_points=[CommandHandler("xoadulieu", xoadulieu_start)],
@@ -239,12 +275,10 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("them", them))
     app.add_handler(CommandHandler("xoa", xoa))
-    
-    # Gộp chung /lichsu và /thang vào cùng 1 hàm xuất kết quả
     app.add_handler(CommandHandler("lichsu", lichsu))
     app.add_handler(CommandHandler("thang", lichsu))
-    
     app.add_handler(CommandHandler("tuan", report_week))
+    app.add_handler(CommandHandler("backup", backup_db))
     
     print("Bot started...")
     app.run_polling()
