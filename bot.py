@@ -76,7 +76,7 @@ def delete_entries_by_date(user_id: int, target_date: datetime) -> int:
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     date_str = target_date.strftime("%Y-%m-%d")
-    c.execute("DELETE FROM overtime WHERE user_id = ? AND DATE(timestamp) = ?", (user_id, date_str))
+    c.execute("DELETE FROM overtime WHERE user_id = ? AND DATE(timestamp, '+7 hours') = ?", (user_id, date_str))
     deleted_count = c.rowcount
     conn.commit()
     conn.close()
@@ -85,7 +85,12 @@ def delete_entries_by_date(user_id: int, target_date: datetime) -> int:
 def get_daily_summary_in_range(user_id: int, start_dt: datetime, end_dt: datetime) -> list[tuple]:
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("""SELECT DATE(timestamp), SUM(hours) FROM overtime WHERE user_id = ? AND timestamp >= ? AND timestamp < ? GROUP BY DATE(timestamp) ORDER BY DATE(timestamp) ASC""", (user_id, start_dt, end_dt))
+    c.execute("""SELECT DATE(timestamp, '+7 hours'), SUM(hours) 
+                 FROM overtime 
+                 WHERE user_id = ? AND timestamp >= ? AND timestamp < ? 
+                 GROUP BY DATE(timestamp, '+7 hours') 
+                 ORDER BY DATE(timestamp, '+7 hours') ASC""", 
+              (user_id, start_dt, end_dt))
     results = c.fetchall()
     conn.close()
     return results
@@ -149,10 +154,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• <code>/lichsu</code> - Xem chi tiết tháng hiện tại\n"
         "• <code>/thangtruoc</code> - Xem chi tiết tháng trước\n"
         "• <code>/tuan</code> - Xem giờ tuần này\n"
-        "• <code>/xoa</code> - Xóa mục gần nhất hoặc ngày cụ thể\n"
+        "• <code>/xoa</code> - Xóa mục gần nhất hoặc theo ngày\n"
         "• <code>/backup</code> - Tải file dữ liệu thủ công\n"
         "• <code>/check</code> - Kiểm tra trạng thái bot\n"
-        "<i>(Bot tự gửi báo cáo tuần vào Chủ Nhật, báo cáo tháng vào cuối tháng, backup CN)</i>"
+        "• <code>/xoadulieu</code> - Xóa sạch dữ liệu\n"
+        "<i>(Bot tự gửi báo cáo tuần vào 6h Chủ Nhật, báo cáo tháng vào cuối tháng, backup 0h CN)</i>"
     )
 
 async def them(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -160,12 +166,13 @@ async def them(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     
     if len(args) < 1:
-        await update.message.reply_text("⚠️ Sai cú pháp.\nVí dụ:\n- Hôm nay: /them 2\n- Nhập bù: /them 2 10/8")
+        await update.message.reply_text("⚠️ Sai cú pháp.\nVí dụ:\n- Hôm nay: /them 2\n- Nhập bù: /them 2 10/9")
         return
         
     try:
         hours = float(args[0])
-        if hours <= 0: raise ValueError
+        if hours <= 0:
+            raise ValueError
     except ValueError:
         await update.message.reply_text("❌ Số giờ không hợp lệ!")
         return
@@ -217,7 +224,7 @@ async def xoa(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
             
     if not parsed_successfully:
-        await update.message.reply_text("❌ Định dạng ngày không hợp lệ!\nVí dụ: /xoa 10/8")
+        await update.message.reply_text("❌ Định dạng ngày không hợp lệ!\nVí dụ: /xoa 10/9")
         return
         
     deleted_count = delete_entries_by_date(user_id, target_date)
@@ -265,7 +272,7 @@ async def thangtruoc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for d, h in summaries:
         try:
             date_obj = datetime.strptime(d, "%Y-%m-%d")
-            d_formatted = f"{date_obj.day}-{date_obj.month}"
+            d_formatted = f"{date_obj.day}-{date_obj.month}-{date_obj.year}"
         except ValueError:
             d_formatted = d
         msg.append(f"• {d_formatted}: <b>{h}</b> giờ")
@@ -317,12 +324,14 @@ async def check_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # CONVERSATION XÓA TOÀN BỘ DỮ LIỆU
 CONFIRM_DELETE = 0
 async def xoadulieu_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.message.reply_text("⚠️ Gõ /xacnhanxoa để xoá VĨNH VIỄN toàn bộ dữ liệu.")
+    await update.message.reply_text("⚠️ Gõ /xacnhanxoa để xoá VĨNH VIỄN toàn bộ dữ liệu, hoặc /huy để hủy.")
     return CONFIRM_DELETE
+
 async def xoadulieu_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     delete_all_user_data(update.effective_user.id)
     await update.message.reply_text("Đã xoá sạch dữ liệu.")
     return ConversationHandler.END
+
 async def xoadulieu_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text("Đã huỷ.")
     return ConversationHandler.END
@@ -339,7 +348,7 @@ async def auto_backup_job(application):
                     filename=f"overtime_autobackup_weekly_{datetime.now(VN_TZ).strftime('%d_%m_%Y')}.db"
                 )
         except Exception as e:
-            pass
+            logger.error(f"Lỗi gửi auto backup: {e}")
 
 async def send_weekly_report_job(application: Application):
     logger.info("Đang chạy gửi báo cáo tuần tự động lúc 6h sáng Chủ Nhật...")
@@ -357,7 +366,7 @@ async def send_weekly_report_job(application: Application):
             try:
                 await application.bot.send_message(chat_id=user_id, text=msg, parse_mode='HTML')
             except Exception as e:
-                logger.error(f"Lỗi gửi báo cáo tuần: {e}")
+                logger.error(f"Lỗi gửi báo cáo tuần cho {user_id}: {e}")
 
 async def send_monthly_report_job(application: Application):
     logger.info("Đang chạy gửi báo cáo tháng tự động lúc 6h sáng ngày cuối tháng...")
@@ -384,7 +393,7 @@ async def send_monthly_report_job(application: Application):
             try:
                 await application.bot.send_message(chat_id=user_id, text="\n".join(msg), parse_mode='HTML')
             except Exception as e:
-                logger.error(f"Lỗi gửi báo cáo tháng: {e}")
+                logger.error(f"Lỗi gửi báo cáo tháng cho {user_id}: {e}")
 
 scheduler = AsyncIOScheduler(timezone="Asia/Ho_Chi_Minh")
 
@@ -393,13 +402,13 @@ async def post_init(application: Application):
     scheduler.add_job(auto_backup_job, 'cron', day_of_week='sun', hour=0, minute=0, args=[application], name="Backup (CN lúc 0:00)")
     # Báo cáo tuần: Chạy lúc 6:00 sáng Chủ Nhật hằng tuần
     scheduler.add_job(send_weekly_report_job, 'cron', day_of_week='sun', hour=6, minute=0, args=[application], name="Báo cáo Tuần (CN lúc 6:00)")
-    # Báo cáo tháng: Chạy lúc 6:00 sáng vào ngày CÚÔI CÙNG của tháng
+    # Báo cáo tháng: Chạy lúc 6:00 sáng vào ngày CUỐI CÙNG của tháng
     scheduler.add_job(send_monthly_report_job, 'cron', day='last', hour=6, minute=0, args=[application], name="Báo cáo Tháng (Ngày cuối tháng 6:00)")
-    # Dọn dẹp dữ liệu cũ hơn 3 tháng
+    # Dọn dẹp dữ liệu cũ hơn 3 tháng lúc 0:05 mỗi ngày
     scheduler.add_job(cleanup_old_data, 'cron', hour=0, minute=5, args=[3], name="Dọn dẹp dữ liệu (Mỗi ngày lúc 0:05)")
     
     scheduler.start()
-    logger.info("Scheduler đã khởi động với báo cáo Tuần và Tháng riêng biệt.")
+    logger.info("Scheduler đã khởi động thành công.")
 
 # --- MAIN ---
 def main():
