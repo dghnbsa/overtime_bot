@@ -1,0 +1,14 @@
+[Unit]
+Description=Zalo Overtime Bot
+After=network.target
+
+[Service]
+User=root
+Group=root
+WorkingDirectory=/root/overtime_bot
+ExecStart=/root/overtime_bot/venv/bin/python3 /root/overtime_bot/bot_zalo.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
