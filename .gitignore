@@ -3,3 +3,5 @@ __pycache__/
 .env
 overtime.db
 overtime.db-*
+overtime_zalo.db
+overtime_zalo.db-*

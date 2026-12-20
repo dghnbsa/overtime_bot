@@ -51,13 +51,15 @@ def _db():
 
 
 # --- DATABASE ---
-def init_db():
+def init_db(user_id_type: str = "INTEGER"):
+    if user_id_type not in ("INTEGER", "TEXT"):
+        raise ValueError("Invalid user_id_type")
     with _db() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("""
+        conn.execute(f"""
             CREATE TABLE IF NOT EXISTS overtime (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                user_id {user_id_type} NOT NULL,
                 timestamp DATETIME NOT NULL,
                 hours REAL NOT NULL,
                 note TEXT
@@ -208,7 +210,7 @@ def get_last_month_range(now: datetime | None = None) -> tuple[datetime, datetim
     return start_last, start_current
 
 
-def format_daily_lines(summaries: list[tuple[str, float]], bullet_fmt: str) -> tuple[list[str], float]:
+def format_daily_lines(summaries: list[tuple[str, float]], bullet_fmt: str, bold: bool = True) -> tuple[list[str], float]:
     lines = []
     total = 0.0
     for d, h in summaries:
@@ -217,7 +219,8 @@ def format_daily_lines(summaries: list[tuple[str, float]], bullet_fmt: str) -> t
             label = bullet_fmt.format(day=dt.day, month=dt.month, year=dt.year)
         except ValueError:
             label = d
-        lines.append(f"• {label}: <b>{_fmt_hours(h)}</b> giờ")
+        hrs = f"<b>{_fmt_hours(h)}</b>" if bold else _fmt_hours(h)
+        lines.append(f"• {label}: {hrs} giờ")
         total += h
     return lines, total
 

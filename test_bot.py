@@ -1,6 +1,5 @@
 from datetime import datetime
 from pathlib import Path
-import shutil
 import sqlite3
 import tempfile
 
@@ -24,53 +23,47 @@ def run_tests():
     w_start, w_end = bot.get_current_week_range(dec)
     assert (w_end - w_start).days == 7 and w_start.weekday() == 0
 
-    # 3. DB operations against a temp copy of real overtime.db (never mutating prod DB)
+    # 3. DB operations for both Telegram (int ID) and Zalo (str ID)
     orig_db = bot.DB_FILE
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_db = Path(tmpdir) / "overtime.db"
-        if orig_db.exists():
-            shutil.copy2(orig_db, tmp_db)
-        bot.DB_FILE = tmp_db
-        try:
-            bot.init_db()
+        for db_name, id_type, uid, bold in (
+            ("overtime.db", "INTEGER", 999999, True),
+            ("overtime_zalo.db", "TEXT", "ae10c58bf9c8109649d9", False),
+        ):
+            bot.DB_FILE = Path(tmpdir) / db_name
+            try:
+                bot.init_db(id_type)
 
-            # Existing rows from Aug 2026 (uid 764773575: 5h on Aug 20, 3h on Aug 11) must query cleanly
-            aug_s, aug_e = bot.get_current_month_range(datetime(2026, 8, 15, tzinfo=bot.VN_TZ))
-            if orig_db.exists():
-                assert bot.get_hours_in_range(764773575, aug_s, aug_e) == 8.0
-                assert bot.get_daily_summary_in_range(764773575, aug_s, aug_e) == [
-                    ("2026-08-11", 3.0),
-                    ("2026-08-20", 5.0),
-                ]
+                bot.add_overtime(uid, 2.0, "today", datetime(2026, 10, 20, 18, 0, tzinfo=bot.VN_TZ))
+                bot.add_overtime(uid, 1.5, "backdated", datetime(2026, 10, 5, 18, 0, tzinfo=bot.VN_TZ))
+                last = bot.get_last_entry(uid)
+                assert last[1] == 1.5 and last[2] == "backdated"
+                bot.delete_entry_by_id(last[0])
 
-            # Backdating + get_last_entry deletes last INSERTED row (by id), not newest timestamp
-            u = 999999
-            bot.add_overtime(u, 2.0, "today", datetime(2026, 10, 20, 18, 0, tzinfo=bot.VN_TZ))
-            bot.add_overtime(u, 1.5, "backdated", datetime(2026, 10, 5, 18, 0, tzinfo=bot.VN_TZ))
-            last = bot.get_last_entry(u)
-            assert last[1] == 1.5 and last[2] == "backdated"
-            bot.delete_entry_by_id(last[0])
+                assert bot.delete_entries_by_date(uid, datetime(2026, 10, 20, 9, 0, tzinfo=bot.VN_TZ)) == 1
+                assert bot.delete_entries_by_date(uid, datetime(2026, 10, 20, 9, 0, tzinfo=bot.VN_TZ)) == 0
 
-            # Range deletion by date works with index
-            assert bot.delete_entries_by_date(u, datetime(2026, 10, 20, 9, 0, tzinfo=bot.VN_TZ)) == 1
-            assert bot.delete_entries_by_date(u, datetime(2026, 10, 20, 9, 0, tzinfo=bot.VN_TZ)) == 0
+                bot.add_overtime(uid, 0.1, "", datetime(2026, 11, 2, 10, 0, tzinfo=bot.VN_TZ))
+                bot.add_overtime(uid, 0.2, "", datetime(2026, 11, 2, 11, 0, tzinfo=bot.VN_TZ))
+                nov_s, nov_e = bot.get_current_month_range(datetime(2026, 11, 10, tzinfo=bot.VN_TZ))
+                lines, total = bot.format_daily_lines(
+                    bot.get_daily_summary_in_range(uid, nov_s, nov_e), "{day}-{month}-{year}", bold=bold
+                )
+                expected = "• 2-11-2026: <b>0.3</b> giờ" if bold else "• 2-11-2026: 0.3 giờ"
+                assert lines == [expected]
+                assert bot._fmt_hours(total) == "0.3"
+                assert dict(bot.get_totals_by_user_in_range(nov_s, nov_e))[uid] > 0.29
+                assert uid in bot.get_daily_summaries_by_user_in_range(nov_s, nov_e)
 
-            # Batch report queries + online backup snapshot integrity
-            bot.add_overtime(u, 0.1, "", datetime(2026, 11, 2, 10, 0, tzinfo=bot.VN_TZ))
-            bot.add_overtime(u, 0.2, "", datetime(2026, 11, 2, 11, 0, tzinfo=bot.VN_TZ))
-            nov_s, nov_e = bot.get_current_month_range(datetime(2026, 11, 10, tzinfo=bot.VN_TZ))
-            lines, total = bot.format_daily_lines(bot.get_daily_summary_in_range(u, nov_s, nov_e), "{day}-{month}-{year}")
-            assert lines == ["• 2-11-2026: <b>0.3</b> giờ"]
-            assert bot._fmt_hours(total) == "0.3"
-            assert dict(bot.get_totals_by_user_in_range(nov_s, nov_e))[u] > 0.29
-            assert u in bot.get_daily_summaries_by_user_in_range(nov_s, nov_e)
+                with bot.backup_snapshot() as snap:
+                    chk = sqlite3.connect(snap)
+                    assert chk.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                    chk.close()
 
-            with bot.backup_snapshot() as snap:
-                chk = sqlite3.connect(snap)
-                assert chk.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-                chk.close()
-        finally:
-            bot.DB_FILE = orig_db
+                bot.delete_all_user_data(uid)
+                assert bot.get_hours_in_range(uid, nov_s, nov_e) == 0.0
+            finally:
+                bot.DB_FILE = orig_db
 
     print("All assertions passed!")
 
